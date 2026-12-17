@@ -55,6 +55,9 @@ Binary Search sorts a copy before searching. Therefore the complete request incl
 - Custom HTTP 400, 403, 404, 405 and 500 pages. Unexpected errors are logged without exposing tracebacks to visitors.
 - Rotating logs are stored in `logs/library.log`.
 
+## Backup and restore
+Open **Backup & restore** in the navigation. Create a timestamped ZIP containing all five JSON data files, download a saved archive, or restore an archive made by this application. The application validates the manifest, exact file list, upload size, expanded size, JSON shape and duplicate IDs before applying data. It creates a safety backup of current data before restoring. Upload limit is 10 MB; expanded archive limit is 20 MB. Backups are saved locally in `backups/` and excluded from Git, so copy them to another safe location.
+
 ## Tests
 ```bash
 python -m unittest discover -s tests -v
