@@ -8,12 +8,21 @@ from logging.handlers import RotatingFileHandler
 import json
 import logging
 import os
+import re
+import zipfile
+from io import BytesIO
+from flask import send_file, abort
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 LOG_DIR = BASE_DIR / "logs"
 DATA_DIR.mkdir(exist_ok=True)
 LOG_DIR.mkdir(exist_ok=True)
+BACKUP_DIR = BASE_DIR / "backups"
+BACKUP_DIR.mkdir(exist_ok=True)
+MAX_BACKUP_UPLOAD = 10 * 1024 * 1024
+MAX_BACKUP_EXPANDED = 20 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = MAX_BACKUP_UPLOAD
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "development-only-change-this-key")
@@ -29,6 +38,9 @@ MEMBERS_FILE = DATA_DIR / "members.json"
 LOANS_FILE = DATA_DIR / "loans.json"
 RESERVATIONS_FILE = DATA_DIR / "reservations.json"
 ACTIVITY_FILE = DATA_DIR / "activity.json"
+BACKUP_DATA_FILES = {"books.json": BOOKS_FILE, "members.json": MEMBERS_FILE, "loans.json": LOANS_FILE, "reservations.json": RESERVATIONS_FILE, "activity.json": ACTIVITY_FILE}
+BACKUP_MEMBERS = set(BACKUP_DATA_FILES) | {"manifest.json"}
+BACKUP_FILENAME = re.compile(r"^library-backup-\d{8}-\d{6}-\d{6}\.zip$")
 
 @dataclass
 class Book:
@@ -153,6 +165,126 @@ def binary_search(book_list, target):
         else:
             high = middle - 1
     return None
+
+
+def current_data_snapshot():
+    return {
+        "books.json": [asdict(book) for book in books.values()],
+        "members.json": [asdict(member) for member in members.values()],
+        "loans.json": list(loans),
+        "reservations.json": list(reservations),
+        "activity.json": list(activity),
+    }
+
+def create_backup_bytes(snapshot=None):
+    snapshot = snapshot if snapshot is not None else current_data_snapshot()
+    manifest = {"application": "Library Management System", "format_version": 1,
+                "created_at": datetime.now().isoformat(timespec="seconds")}
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest, indent=2))
+        for filename in BACKUP_DATA_FILES:
+            archive.writestr(filename, json.dumps(snapshot[filename], indent=2, ensure_ascii=False))
+    return buffer.getvalue()
+
+def save_backup(snapshot=None):
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    filename = f"library-backup-{timestamp}.zip"
+    try:
+        (BACKUP_DIR / filename).write_bytes(create_backup_bytes(snapshot))
+    except OSError as exc:
+        app.logger.exception("Could not create backup")
+        raise RuntimeError("Could not save the backup. Check folder permissions and disk space.") from exc
+    return filename
+
+def list_backups():
+    items = []
+    for path in sorted(BACKUP_DIR.glob("library-backup-*.zip"), reverse=True):
+        if not BACKUP_FILENAME.fullmatch(path.name) or not path.is_file():
+            continue
+        try:
+            items.append({"filename": path.name, "size_kb": round(path.stat().st_size / 1024, 1),
+                          "modified": datetime.fromtimestamp(path.stat().st_mtime).strftime("%d %b %Y, %H:%M")})
+        except OSError:
+            app.logger.exception("Could not read backup metadata for %s", path.name)
+    return items
+
+def validate_backup_bytes(raw_bytes):
+    if not raw_bytes:
+        raise ValueError("The uploaded backup file is empty.")
+    try:
+        with zipfile.ZipFile(BytesIO(raw_bytes), "r") as archive:
+            infos = archive.infolist()
+            names = [info.filename for info in infos]
+            if len(names) != len(set(names)):
+                raise ValueError("The archive contains duplicate entries.")
+            if set(names) != BACKUP_MEMBERS or len(names) != len(BACKUP_MEMBERS):
+                raise ValueError("This ZIP does not contain all required library backup files.")
+            if any(info.is_dir() or info.filename not in BACKUP_MEMBERS for info in infos):
+                raise ValueError("The archive contains an unexpected file or path.")
+            if sum(info.file_size for info in infos) > MAX_BACKUP_EXPANDED:
+                raise ValueError("The expanded backup is larger than the 20 MB limit.")
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            if (not isinstance(manifest, dict)
+                    or manifest.get("application") != "Library Management System"
+                    or manifest.get("format_version") != 1):
+                raise ValueError("The backup format or application version is unsupported.")
+            data = {name: json.loads(archive.read(name).decode("utf-8")) for name in BACKUP_DATA_FILES}
+    except (zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError, KeyError, OSError, RuntimeError) as exc:
+        raise ValueError("The uploaded file is not a valid Library Management System backup ZIP.") from exc
+
+    if any(not isinstance(value, list) for value in data.values()):
+        raise ValueError("Each backup data file must contain a JSON list.")
+    restored_books, restored_members = {}, {}
+    for record in data["books.json"]:
+        if not isinstance(record, dict):
+            raise ValueError("The backup contains an invalid book record.")
+        try:
+            book = Book(**record)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("A book record is missing required fields.") from exc
+        if (not isinstance(book.book_id, str) or not book.book_id.strip()
+                or not isinstance(book.title, str) or not book.title.strip()
+                or not isinstance(book.author, str) or not isinstance(book.isbn, str)
+                or isinstance(book.publication_year, bool) or not isinstance(book.publication_year, int)
+                or not isinstance(book.is_available, bool)):
+            raise ValueError("A book record contains invalid values.")
+        if book.book_id in restored_books:
+            raise ValueError("The backup contains duplicate Book IDs.")
+        restored_books[book.book_id] = book
+    for record in data["members.json"]:
+        if not isinstance(record, dict):
+            raise ValueError("The backup contains an invalid member record.")
+        try:
+            member = Member(**record)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("A member record is missing required fields.") from exc
+        if (not isinstance(member.member_id, str) or not member.member_id.strip()
+                or not isinstance(member.name, str) or not member.name.strip()
+                or not isinstance(member.email, str)):
+            raise ValueError("A member record contains invalid values.")
+        if member.member_id in restored_members:
+            raise ValueError("The backup contains duplicate Member IDs.")
+        restored_members[member.member_id] = member
+    for filename in ("loans.json", "reservations.json", "activity.json"):
+        if any(not isinstance(record, dict) for record in data[filename]):
+            raise ValueError(f"{filename} must contain a list of JSON objects.")
+    return {"books": restored_books, "members": restored_members, "loans": data["loans.json"],
+            "reservations": data["reservations.json"], "activity": data["activity.json"]}
+
+def restore_data_files(snapshot):
+    previous = current_data_snapshot()
+    try:
+        for filename, path in BACKUP_DATA_FILES.items():
+            write_json(path, snapshot[filename])
+    except RuntimeError:
+        app.logger.exception("Restore write failed; attempting rollback")
+        for filename, path in BACKUP_DATA_FILES.items():
+            try:
+                write_json(path, previous[filename])
+            except RuntimeError:
+                app.logger.critical("Rollback failed for %s", filename)
+        raise
 
 def next_member_id():
     numbers = [int(mid[1:]) for mid in members if mid.startswith("M") and mid[1:].isdigit()]
@@ -363,9 +495,67 @@ def add_reservation():
         flash("Reservation added to the queue.", "success")
     return redirect(url_for("reservation_page"))
 
+
+@app.route("/backup")
+def backup_page():
+    return render_template("backup.html", backups=list_backups())
+
+@app.post("/backup/create")
+def create_backup():
+    try:
+        filename = save_backup()
+        flash(f"Backup created: {filename}", "success")
+    except RuntimeError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("backup_page"))
+
+@app.get("/backup/download/<filename>")
+def download_backup(filename):
+    if not BACKUP_FILENAME.fullmatch(filename):
+        abort(404)
+    path = (BACKUP_DIR / filename).resolve()
+    if path.parent != BACKUP_DIR.resolve() or not path.is_file():
+        abort(404)
+    return send_file(path, as_attachment=True, download_name=filename, mimetype="application/zip")
+
+@app.post("/backup/restore")
+def restore_backup():
+    global books, members, loans, reservations, activity
+    uploaded = request.files.get("backup_file")
+    if uploaded is None or not uploaded.filename:
+        flash("Choose a backup ZIP file first.", "error")
+        return redirect(url_for("backup_page"))
+    raw_bytes = uploaded.read(MAX_BACKUP_UPLOAD + 1)
+    if len(raw_bytes) > MAX_BACKUP_UPLOAD:
+        flash("The uploaded backup is larger than the 10 MB limit.", "error")
+        return redirect(url_for("backup_page"))
+    try:
+        restored = validate_backup_bytes(raw_bytes)
+        safety_backup = save_backup()
+        replacement = {
+            "books.json": [asdict(book) for book in restored["books"].values()],
+            "members.json": [asdict(member) for member in restored["members"].values()],
+            "loans.json": restored["loans"],
+            "reservations.json": restored["reservations"],
+            "activity.json": restored["activity"],
+        }
+        restore_data_files(replacement)
+        books, members = restored["books"], restored["members"]
+        loans, reservations, activity = restored["loans"], deque(restored["reservations"]), restored["activity"]
+        app.logger.info("Data restored; pre-restore safety backup: %s", safety_backup)
+        flash(f"Restore completed. Previous data is preserved in {safety_backup}.", "success")
+    except (ValueError, RuntimeError) as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("backup_page"))
+
 @app.route("/data-structures")
 def data_structures():
     return render_template("data_structures.html")
+
+@app.errorhandler(413)
+def upload_too_large(error):
+    return render_template("error.html", code=413, heading="Upload too large",
+                           message="The backup upload exceeds the 10 MB limit."), 413
 
 @app.errorhandler(400)
 def bad_request(error):
