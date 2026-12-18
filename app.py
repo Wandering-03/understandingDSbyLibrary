@@ -22,9 +22,9 @@ BACKUP_DIR = BASE_DIR / "backups"
 BACKUP_DIR.mkdir(exist_ok=True)
 MAX_BACKUP_UPLOAD = 10 * 1024 * 1024
 MAX_BACKUP_EXPANDED = 20 * 1024 * 1024
-app.config["MAX_CONTENT_LENGTH"] = MAX_BACKUP_UPLOAD
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_BACKUP_UPLOAD
 app.secret_key = os.environ.get("SECRET_KEY", "development-only-change-this-key")
 handler = RotatingFileHandler(LOG_DIR / "library.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
 handler.setLevel(logging.INFO)
